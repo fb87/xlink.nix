@@ -22,17 +22,21 @@
         exit 1
       fi
 
-      echo "bench-vda: write $dev size=64M bs=$bs"
-      dd if=/dev/zero of="$dev" bs="$bs" count="$count"
+      echo "=== xlink-bus block benchmark ==="
+      echo "Device: $dev"
+      echo "Total:  64 MB (bs=$bs count=$count)"
+      echo
+
+      echo "--- Sequential write test ---"
+      dd if=/dev/zero of="$dev" bs="$bs" count="$count" 2>&1
       sync
 
       echo 3 > /proc/sys/vm/drop_caches
 
-      echo "bench-vda: single read (cold cache)"
-      dd if="$dev" of=/dev/null bs=64K count=1
-
-      echo "bench-vda: read $dev size=64M bs=$bs"
-      dd if="$dev" of=/dev/null bs="$bs" count="$count" iflag=direct
+      echo "--- Sequential read test (cold cache, direct I/O) ---"
+      dd if="$dev" of=/dev/null bs="$bs" count="$count" iflag=direct 2>&1
+      echo
+      echo "=== benchmark complete ==="
     '';
 
     xlink_fabric = pkgs.pkgsStatic.stdenv.mkDerivation {
@@ -41,6 +45,22 @@
       installPhase = ''
         mkdir -p $out/bin
         cp -f xlink-fabric $out/bin/
+      '';
+    };
+
+    xlink_usb_module = let
+      linux = pkgs.linuxPackages_latest;
+    in linux.stdenv.mkDerivation rec {
+      name = "xlink-usb-module";
+      src = ./src/frontend;
+      KVER = "${linux.kernel.modDirVersion}";
+      KDIR = "${linux.kernel.dev}/lib/modules/${KVER}/build";
+      buildPhase = ''
+        make KDIR=$KDIR
+      '';
+      installPhase = ''
+        mkdir -p $out
+        cp xlink.ko $out/
       '';
     };
 
@@ -56,7 +76,7 @@
       # USB gadget via FunctionFS
       modprobe udc_core       || true
       modprobe libcomposite   || true
-      modprobe dummy_hcd is_super_speed=1 || true
+      modprobe dummy_hcd || true
 
       mount -t configfs none /sys/kernel/config 2>/dev/null || true
 
@@ -80,7 +100,14 @@
       mkdir -p /dev/ffs-xlink
       mount -t functionfs usb0 /dev/ffs-xlink 2>/dev/null || true
 
-      /bin/xlink-fabric /dev/ffs-xlink dummy_udc.0 &
+      echo "--- both rng + blk devices enabled ---"
+
+      XLINK_FABRIC_OPTS=""
+      if ! grep -qw xlink.bench=1 /proc/cmdline; then
+        XLINK_FABRIC_OPTS="--verbose"
+      fi
+
+      /bin/xlink-fabric /dev/ffs-xlink dummy_udc.0 $XLINK_FABRIC_OPTS &
 
       sleep 2
 
@@ -92,23 +119,32 @@
       done
       ls -la /sys/bus/usb/devices/ || true
 
-      mkdir -p /tmp
-      dd if=/dev/zero of=/tmp/vusb-blk.img bs=1 count=0 seek=67108864
+      echo "--- Loading virtio core before xlink.ko ---"
+      modprobe virtio              || true
+      modprobe virtio_ring         || true
 
-      modprobe virtio     || true
-      modprobe virtio_rng || true
-      modprobe virtio_blk || true
+      echo "--- Loading xlink.ko (USB host + virtio transport) ---"
+      insmod /xlink.ko || true
       sleep 1
+      ls -la /dev/xlink-usb 2>/dev/null && echo "xlink: /dev/xlink-usb created" || true
+
+      echo "--- Loading virtio drivers ---"
+      modprobe virtio_blk || true
+      modprobe virtio_rng  || true
+      sleep 1
+      echo "--- virtio devices ---"
+      ls -la /sys/bus/virtio/devices/ 2>/dev/null || echo "(no virtio devices)"
+      dmesg | grep -i xlink-virtio || true
+      ls /dev/vd* 2>/dev/null && echo "(vd* present)" || echo "(no vd devices)"
+      ls /dev/hwrng 2>/dev/null && echo "(hwrng present)" || echo "(no hwrng)"
 
       if grep -qw xlink.rng=1 /proc/cmdline; then
         ls /dev/hwrng || true
         dd if=/dev/hwrng bs=512 count=1 | od -A x -t x1
       fi
 
-      ls /dev/vd* || true
-
       if grep -qw xlink.blk=1 /proc/cmdline; then
-        /bin/bench-vda || true
+        /bin/bench-vda /dev/vda || true
       fi
 
       if grep -qw xlink.bench=1 /proc/cmdline; then
@@ -120,6 +156,7 @@
       mkdir -p initrd/{dev,sys,proc,bin,sbin,etc/init.d}
 
       cp -f ${initrc} initrd/etc/init.d/rcS
+      cp -f ${xlink_usb_module}/xlink.ko initrd/
       cp -f ${bench-vda} initrd/bin/bench-vda
       cp -f ${xlink_fabric}/bin/xlink-fabric initrd/bin/
 
@@ -157,13 +194,23 @@
       ${pkgs.qemu}/bin/qemu-system-x86_64 -nographic -m 1G -smp 2 $kvm_opts \
         -kernel ${pkgs.linuxPackages_latest.kernel}/bzImage \
         -initrd ${initrd} \
-        -append "console=ttyS0 root=/dev/ram0 rdinit=/linuxrc xlink.bench=1 xlink.rng=1 xlink.blk=1"
+        -append "console=ttyS0 root=/dev/ram0 rdinit=/linuxrc xlink.blk=1 xlink.bench=1"
+    '';
+
+    rngvm = pkgs.writeShellScriptBin "rngvm" ''
+      kvm_opts="-cpu max"
+      [ -w /dev/kvm ] && kvm_opts="-enable-kvm -cpu host"
+
+      ${pkgs.qemu}/bin/qemu-system-x86_64 -nographic -m 1G -smp 2 $kvm_opts \
+        -kernel ${pkgs.linuxPackages_latest.kernel}/bzImage \
+        -initrd ${initrd} \
+        -append "console=ttyS0 root=/dev/ram0 rdinit=/linuxrc xlink.rng=1 xlink.bench=1"
     '';
 
    in
    {
       packages.x86_64-linux = {
-        inherit runvm benvm xlink_fabric;
+        inherit runvm benvm rngvm xlink_fabric xlink_usb_module;
         default = runvm;
       };
    };
