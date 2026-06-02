@@ -84,7 +84,13 @@
 
       sleep 2
 
-      lsusb || true
+      echo "--- USB devices ---"
+      for dev in /sys/bus/usb/devices/*; do
+        if [ -f "$dev/product" ]; then
+          echo "  $(cat "$dev/idVendor" 2>/dev/null):$(cat "$dev/idProduct" 2>/dev/null) - $(cat "$dev/product" 2>/dev/null)"
+        fi
+      done
+      ls -la /sys/bus/usb/devices/ || true
 
       mkdir -p /tmp
       dd if=/dev/zero of=/tmp/vusb-blk.img bs=1 count=0 seek=67108864
@@ -116,7 +122,6 @@
       cp -f ${initrc} initrd/etc/init.d/rcS
       cp -f ${bench-vda} initrd/bin/bench-vda
       cp -f ${xlink_fabric}/bin/xlink-fabric initrd/bin/
-      cp -f ${pkgs.pkgsStatic.usbutils}/bin/lsusb initrd/bin/
 
       ${pkgs.rsync}/bin/rsync -av ${pkgs.pkgsStatic.busybox}/* initrd/
       ${pkgs.rsync}/bin/rsync -av ${pkgs.linuxPackages_latest.kernel.modules}/lib initrd/
